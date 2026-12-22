@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simple Image Generation (OpenRouter)</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, sans-serif;
+    max-width: 760px;
+    margin: 2rem auto;
+    padding: 0 1rem;
+    line-height: 1.5;
+  }
+  h1 { font-size: 1.4rem; }
+  label { display: block; margin-top: 1rem; font-weight: 600; }
+  input, textarea, select {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0.45rem;
+    margin-top: 0.25rem;
+    font: inherit;
+  }
+  textarea { min-height: 3.5rem; resize: vertical; }
+  button { padding: 0.45rem 1rem; font: inherit; cursor: pointer; }
+  .row { display: flex; gap: 0.5rem; }
+  .row select { flex: 1; }
+  .row button { margin-top: 0.25rem; }
+  .hint { font-size: 0.85rem; opacity: 0.75; margin-top: 0.25rem; }
+  #status { margin-top: 1rem; white-space: pre-wrap; }
+  #status.error { color: #c0392b; font-weight: 600; }
+  #output img { display: block; max-width: 100%; margin-top: 1rem; border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<h1>Simple Image Generation (OpenRouter)</h1>
+
+<form id="form">
+  <label for="apiKey">OpenRouter API key</label>
+  <input type="password" id="apiKey" autocomplete="off" placeholder="sk-or-v1-...">
+  <p class="hint">Tip: open this file as <code>image-gen.html?key=YOUR_KEY</code>. The key stays in this page only.</p>
+
+  <label for="model">Model</label>
+  <div class="row">
+    <select id="model"></select>
+    <button type="button" id="reloadModels">Reload</button>
+  </div>
+
+  <label for="prompt">Prompt</label>
+  <textarea id="prompt">But make him Rainbow Dash.</textarea>
+
+  <label for="files">Reference images (optional, one or more)</label>
+  <input type="file" id="files" accept="image/*" multiple>
+
+  <label for="aspectRatio">Aspect ratio (optional)</label>
+  <select id="aspectRatio">
+    <option value="">default</option>
+    <option>1:1</option>
+    <option>16:9</option>
+    <option>9:16</option>
+    <option>4:3</option>
+    <option>3:4</option>
+  </select>
+
+  <button type="submit" id="generateBtn">Generate</button>
+</form>
+
+<div id="status" aria-live="polite"></div>
+<div id="output"></div>
+
+<script>
+'use strict';
+
+const DEFAULT_MODEL = 'microsoft/mai-image-2.7-flash';
+
+const $ = (id) => document.getElementById(id);
+const apiKeyInput = $('apiKey');
+const modelSelect = $('model');
+const promptInput = $('prompt');
+const filesInput = $('files');
+const aspectRatioSelect = $('aspectRatio');
+const generateBtn = $('generateBtn');
+const statusEl = $('status');
+const outputEl = $('output');
+
+let modelsById = {}; // discovered model metadata, keyed by model id
+
+// --- API key from URL parameter (?key=... or ?api_key=...), never hardcoded ---
+const urlParams = new URLSearchParams(window.location.search);
+const urlKey = urlParams.get('key') || urlParams.get('api_key');
+if (urlKey) apiKeyInput.value = urlKey;
+
+function setStatus(msg, isError = false) {
+  statusEl.textContent = msg;
+  statusEl.className = isError ? 'error' : '';
+}
+
+// --- Model discovery (public endpoint; auth header sent when available) ---
+async function loadModels() {
+  setStatus('Loading image models…');
+  modelsById = {};
+  const headers = {};
+  const key = apiKeyInput.value.trim();
+  if (key) headers['Authorization'] = 'Bearer ' + key;
+
+  try {
+    const res = await fetch('https://openrouter.ai/api/v1/images/models', { headers });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+
+    modelSelect.innerHTML = '';
+    for (const m of data.data) {
+      modelsById[m.id] = m;
+      const option = document.createElement('option');
+      option.value = m.id;
+      option.textContent = (m.name && m.name !== m.id) ? `${m.name} (${m.id})` : m.id;
+      modelSelect.appendChild(option);
+    }
+    if (Array.from(modelSelect.options).some(o => o.value === DEFAULT_MODEL)) {
+      modelSelect.value = DEFAULT_MODEL;
+    }
+    setStatus('');
+  } catch (err) {
+    console.error("loadModels", err);
+    // Fallback: just the default model
+    modelSelect.innerHTML = '';
+    const option = document.createElement('option');
+    option.value = DEFAULT_MODEL;
+    option.textContent = DEFAULT_MODEL + ' (model discovery failed)';
+    modelSelect.appendChild(option);
+    setStatus('Could not load model list (' + err.message + '). Using ' + DEFAULT_MODEL + '.');
+  }
+}
+$('reloadModels').addEventListener('click', loadModels);
+
+// --- Helpers ---
+function readFileAsDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error('could not read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+// --- Generation ---
+async function generate(event) {
+  event.preventDefault();
+  const key = apiKeyInput.value.trim();
+  if (!key) {
+    setStatus('No API key. Enter one above or open this page with ?key=YOUR_KEY.', true);
+    return;
+  }
+
+  const body = {
+    model: modelSelect.value,
+    prompt: promptInput.value,
+    // Ephemeral output: inline base64 instead of a stored, signed URL.
+    // (b64_json is also forced by zdr below, set here explicitly.)
+    response_format: 'b64_json',
+    provider: {
+      // https://openrouter.ai/docs/guides/routing/provider-selection
+      require_parameters: true,  // fail instead of silently dropping parameters
+      allow_fallbacks: false,     // never fall back to a non-compliant provider
+      data_collection: 'deny',   // don't train on my data
+      zdr: true,                  // zero data retention -> base64, nothing stored
+    },
+  };
+
+  const aspectRatio = aspectRatioSelect.value;
+  if (aspectRatio) body.aspect_ratio = aspectRatio;
+
+  const files = Array.from(filesInput.files);
+  if (files.length > 0) {
+    // Fail early if the selected model cannot take reference images
+    const model = modelsById[body.model];
+    const params = model && model.supported_parameters;
+    if (params && !('input_references' in params)) {
+      setStatus('The selected model does not accept reference images. Choose another model or remove the images.', true);
+      return;
+    }
+    body.input_references = [];
+    for (const file of files) {
+      body.input_references.push({
+        type: 'image_url',
+        image_url: { url: await readFileAsDataURL(file) }, // base64 data: URL
+      });
+    }
+  }
+
+  generateBtn.disabled = true;
+  setStatus('Generating… (this can take a while)');
+  outputEl.innerHTML = '';
+
+  try {
+    const res = await fetch('https://openrouter.ai/api/v1/images', {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + key,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const err = await res.json();
+        if (err && err.error && err.error.message) detail = ': ' + err.error.message;
+      } catch (_) { /* body was not JSON */ }
+      throw new Error('HTTP ' + res.status + detail);
+    }
+
+    const data = await res.json();
+    console.log("/v1/images json reply:", data)
+    let rendered = 0;
+    for (const image of data.data ?? []) {
+      if (image.b64_json) {
+        const img = document.createElement('img');
+        img.src = 'data:' + (image.media_type ?? 'image/png') + ';base64,' + image.b64_json;
+        outputEl.appendChild(img);
+        rendered++;
+      }
+    }
+    setStatus(rendered > 0 ? 'Done.' : 'Response contained no image data.');
+  } catch (err) {
+    setStatus('Error: ' + err.message, true);
+  } finally {
+    generateBtn.disabled = false;
+  }
+}
+
+$('form').addEventListener('submit', generate);
+
+loadModels();
+</script>
+</body>
+</html>
