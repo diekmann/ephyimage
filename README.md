@@ -13,3 +13,7 @@ If you also enabled ZDR in your OpenRouter account, only few compatible models s
 API Key is provided via the browser.
 
 One-shot vibe-coded with GLM 5.4.
+
+## Usage via GitHub Pages
+
+https://diekmann.github.io/ephyimage/image-gen.html?key=sk-or-v1-<OPENROUTER_API_KEY>
